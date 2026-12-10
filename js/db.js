@@ -317,6 +317,8 @@ function addSaleFinancialEntriesToBatch(batch, sale, saleId, timestamp) {
 async function ensureSaleFinancialEntries(sale) {
   if (!sale || sale.status !== 'CONCLUIDA') return;
   const saleId = sale.saleId || sale.id;
+  const existing = await db.collection('financialEntries').where('saleId', '==', saleId).limit(1).get();
+  if (!existing.empty) return;
   const batch = db.batch();
   addSaleFinancialEntriesToBatch(batch, sale, saleId, sale.createdAt || firebase.firestore.FieldValue.serverTimestamp());
   await batch.commit();

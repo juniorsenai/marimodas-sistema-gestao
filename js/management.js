@@ -3,6 +3,7 @@ const MG_LIMITS = { clients: 9000, products: 9000 };
 let allFinancialEntries = [];
 let financialUnsubscribe = null;
 let financeSyncRunning = false;
+let financialEntriesLoaded = false;
 let showInventoryCapital = false;
 let systemSettings = { whatsapp: '', terminal: 'Mercado Pago', cardFeeRates: {} };
 let settingsUnsubscribe = null;
@@ -83,7 +84,9 @@ function getCardFeeRate(installments) {
 
 function loadFinancialEntries() {
   if (financialUnsubscribe) financialUnsubscribe();
+  financialEntriesLoaded = false;
   financialUnsubscribe = db.collection('financialEntries').onSnapshot(snapshot => {
+    financialEntriesLoaded = true;
     allFinancialEntries = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
     allFinancialEntries.sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
     if (managementTab === 'finance') renderManagement();
@@ -95,7 +98,7 @@ function loadFinancialEntries() {
 }
 
 async function syncExistingSalesToFinance() {
-  if (financeSyncRunning || !Array.isArray(allSales)) return;
+  if (financeSyncRunning || !financialEntriesLoaded || !Array.isArray(allSales)) return;
   const registeredSaleIds = new Set(allFinancialEntries.map(entry => entry.saleId).filter(Boolean));
   const missingSales = allSales.filter(sale => sale.status === 'CONCLUIDA' && !registeredSaleIds.has(sale.saleId || sale.id));
   if (!missingSales.length) return;
@@ -412,7 +415,10 @@ async function saveFinanceEntry(event) {
   }
 }
 function getClientPendingDebt(clientId) {
-  return allFinancialEntries.filter(entry => entry.clientId === clientId && entry.status === 'pending').reduce((sum, entry) => sum + Number(entry.amount || 0), 0);
+  return allFinancialEntries.filter(entry =>
+    entry.clientId === clientId && entry.status === 'pending' && entry.type === 'income' &&
+    entry.paymentMethod === 'CREDITO_LOJA' && entry.source !== 'credit_payment'
+  ).reduce((sum, entry) => sum + Number(entry.amount || 0), 0);
 }
 function openReceivablesOverview() {
   const debtors = getManagementClients().map(client => ({ ...client, debt: getClientPendingDebt(client.id) })).filter(client => client.debt > 0).sort((a, b) => b.debt - a.debt);
@@ -469,25 +475,44 @@ async function processCreditPayment(event) {
   const button = event.submitter; if (button) button.disabled = true;
   try {
     const snapshot = await db.collection('financialEntries').where('clientId', '==', clientId).get();
-    const debts = snapshot.docs.map(doc => ({ id: doc.id, ref: doc.ref, ...doc.data() })).filter(entry => entry.status === 'pending').sort((a, b) => String(a.dueDate || '').localeCompare(String(b.dueDate || '')) || ((a.createdAt?.toMillis?.() || 0) - (b.createdAt?.toMillis?.() || 0)));
-    let remainingPayment = paymentAmount;
-    const batch = db.batch();
-    const timestamp = firebase.firestore.FieldValue.serverTimestamp();
-    for (const debt of debts) {
-      if (remainingPayment <= 0.001) break;
-      const debtAmount = Number(debt.amount || 0);
-      const applied = Math.min(debtAmount, remainingPayment);
-      if (applied >= debtAmount - 0.001) batch.update(debt.ref, { status: 'settled', settledAt: timestamp, settledBy: currentUser.uid, receivedAmount: firebase.firestore.FieldValue.increment(applied) });
-      else batch.update(debt.ref, { amount: Number((debtAmount - applied).toFixed(2)), originalAmount: Number(debt.originalAmount || debtAmount), receivedAmount: firebase.firestore.FieldValue.increment(applied), updatedAt: timestamp });
-      remainingPayment = Number((remainingPayment - applied).toFixed(2));
-    }
+    const debtRefs = snapshot.docs.filter(doc => {
+      const entry = doc.data();
+      return entry.type === 'income' && entry.paymentMethod === 'CREDITO_LOJA' && entry.source !== 'credit_payment' && entry.status === 'pending' && Number(entry.amount || 0) > 0;
+    }).map(doc => doc.ref);
     const paymentRef = db.collection('financialEntries').doc();
-    batch.set(paymentRef, { type: 'income', amount: paymentAmount, description: `Recebimento de fiado — ${client.name}`, dueDate: new Date().toISOString().slice(0, 10), status: 'paid', clientId, clientName: client.name, paymentMethod: 'CREDITO_LOJA', source: 'credit_payment', automatic: false, createdAt: timestamp, paidAt: timestamp, createdBy: currentUser.uid, paidBy: currentUser.uid });
-    await batch.commit();
+    await db.runTransaction(async transaction => {
+      const debtDocs = await Promise.all(debtRefs.map(ref => transaction.get(ref)));
+      const debts = debtDocs.filter(doc => doc.exists && doc.data().status === 'pending' && Number(doc.data().amount || 0) > 0)
+        .sort((a, b) => String(a.data().dueDate || '').localeCompare(String(b.data().dueDate || '')) || ((a.data().createdAt?.toMillis?.() || 0) - (b.data().createdAt?.toMillis?.() || 0)));
+      const liveDebt = debts.reduce((sum, doc) => sum + Number(doc.data().amount || 0), 0);
+      if (paymentAmount > liveDebt + 0.001) throw new Error('O valor pago não pode ser maior que o saldo devedor atualizado.');
+      let remainingPayment = paymentAmount;
+      const allocations = [];
+      const timestamp = firebase.firestore.FieldValue.serverTimestamp();
+      for (const debtDoc of debts) {
+        if (remainingPayment <= 0.001) break;
+        const debt = debtDoc.data();
+        const debtAmount = Number(debt.amount || 0);
+        const applied = Math.min(debtAmount, remainingPayment);
+        allocations.push({ debtId: debtDoc.id, saleId: debt.saleId || '', amount: Number(applied.toFixed(2)) });
+        const remainingDebt = Number((debtAmount - applied).toFixed(2));
+        transaction.update(debtDoc.ref, {
+          amount: remainingDebt,
+          originalAmount: Number(debt.originalAmount || (debtAmount + Number(debt.receivedAmount || 0))),
+          receivedAmount: firebase.firestore.FieldValue.increment(applied),
+          status: remainingDebt <= 0.001 ? 'settled' : 'pending',
+          settledAt: remainingDebt <= 0.001 ? timestamp : null,
+          settledBy: remainingDebt <= 0.001 ? currentUser.uid : '',
+          updatedAt: timestamp
+        });
+        remainingPayment = Number((remainingPayment - applied).toFixed(2));
+      }
+      transaction.set(paymentRef, { type: 'income', amount: paymentAmount, description: `Recebimento de fiado — ${client.name}`, dueDate: new Date().toISOString().slice(0, 10), status: 'paid', clientId, clientName: client.name, paymentMethod: 'CREDITO_LOJA', source: 'credit_payment', allocations, unappliedAmount: remainingPayment, automatic: false, createdAt: timestamp, paidAt: timestamp, createdBy: currentUser.uid, paidBy: currentUser.uid });
+    });
     closeCreditPaymentModal();
     showToast(`Recebimento de ${mgMoney(paymentAmount)} confirmado. Restante: ${mgMoney(currentDebt - paymentAmount)}.`, 'success', 6000);
   } catch (error) {
-    console.error('Erro ao receber fiado:', error); showToast('Não foi possível registrar o recebimento.', 'danger');
+    console.error('Erro ao receber fiado:', error); showToast(error.message || 'Não foi possível registrar o recebimento.', 'danger');
   } finally { if (button) button.disabled = false; }
 }
 function renderTeam() {
